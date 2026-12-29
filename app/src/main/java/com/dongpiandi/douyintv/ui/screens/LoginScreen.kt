@@ -1,13 +1,17 @@
 package com.dongpiandi.douyintv.ui.screens
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
+import android.util.Base64
 import android.webkit.CookieManager
+import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
-import android.webkit.WebChromeClient
 import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
@@ -41,11 +45,14 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -64,9 +71,13 @@ import com.dongpiandi.douyintv.ui.theme.Panel
 import com.dongpiandi.douyintv.ui.theme.PanelRaised
 import com.dongpiandi.douyintv.ui.theme.TextPrimary
 import com.dongpiandi.douyintv.ui.theme.TextSecondary
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import org.json.JSONTokener
 import kotlin.coroutines.resume
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -80,14 +91,21 @@ fun LoginScreen(
     val context = LocalContext.current
     val closeFocusRequester = remember { FocusRequester() }
     val refreshFocusRequester = remember { FocusRequester() }
-    var loading by remember { mutableStateOf(true) }
-    var qrVisible by remember { mutableStateOf(false) }
+    var qrImage by remember { mutableStateOf<Bitmap?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var handled by remember { mutableStateOf(false) }
     var probeGeneration by remember { mutableStateOf(0) }
+    var phase by remember { mutableStateOf(QR_STATE_WAITING) }
+    var commitPending by remember { mutableStateOf(false) }
+    val clearTransientError: () -> Unit = { error = null }
+    val setTransientError: (String) -> Unit = { message ->
+        val current = error.orEmpty()
+        if (!current.startsWith("已获取登录 Cookie")) error = message
+    }
     val webView = remember {
         WebView(context).apply {
             setBackgroundColor(AndroidColor.BLACK)
+            CookieManager.getInstance().setAcceptCookie(true)
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -97,6 +115,7 @@ fun LoginScreen(
                 loadWithOverviewMode = true
                 builtInZoomControls = false
                 displayZoomControls = false
+                setSupportMultipleWindows(false)
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 mediaPlaybackRequiresUserGesture = false
                 cacheMode = WebSettings.LOAD_DEFAULT
@@ -113,36 +132,33 @@ fun LoginScreen(
                 )
                 WebViewCompat.addDocumentStartJavaScript(
                     this,
-                    LOGIN_MODAL_FIT_JS,
+                    AUTO_OPEN_LOGIN_JS,
                     setOf("*"),
                 )
                 WebViewCompat.addDocumentStartJavaScript(
                     this,
-                    AUTO_OPEN_LOGIN_JS,
+                    QR_HOOK_JS,
                     setOf("*"),
                 )
             }
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-            webChromeClient = object : WebChromeClient() {
-                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                    if (newProgress >= 65) {
-                        loading = false
-                    }
-                }
-            }
+            webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                    loading = true
-                    qrVisible = false
-                    error = null
+                    if (phase != QR_STATE_CONFIRMED) {
+                        qrImage = null
+                        error = null
+                        phase = QR_STATE_WAITING
+                    }
                 }
 
                 override fun onPageCommitVisible(view: WebView?, url: String?) {
+                    view?.evaluateJavascript(QR_HOOK_JS, null)
                     view?.evaluateJavascript(AUTO_OPEN_LOGIN_JS, null)
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
-                    loading = false
+                    view?.evaluateJavascript(QR_HOOK_JS, null)
                     view?.evaluateJavascript(AUTO_OPEN_LOGIN_JS, null)
                 }
 
@@ -151,8 +167,8 @@ fun LoginScreen(
                     request: android.webkit.WebResourceRequest?,
                     webError: android.webkit.WebResourceError?,
                 ) {
-                    if (request?.isForMainFrame == true) {
-                        loading = false
+                    if (request?.isForMainFrame == true && phase != QR_STATE_CONFIRMED) {
+                        qrImage = null
                         error = "登录页加载失败，请检查网络后重试"
                     }
                 }
@@ -163,14 +179,8 @@ fun LoginScreen(
                 ): Boolean {
                     val uri = request?.url ?: return true
                     val scheme = uri.scheme?.lowercase()
-                    val host = uri.host?.lowercase().orEmpty()
-                    if (scheme != "https" && scheme != "http") return true
-                    val allowed = host == "douyin.com" ||
-                        host.endsWith(".douyin.com") ||
-                        host.endsWith(".iesdouyin.com") ||
-                        host.endsWith(".snssdk.com") ||
-                        host.endsWith(".bytedance.com")
-                    return !allowed
+                    // 登录完成后可能经过字节系其他域名，http(s) 全部放行，只拦自定义 scheme。
+                    return scheme != "https" && scheme != "http"
                 }
             }
             loadUrl("https://www.douyin.com/user/self")
@@ -191,38 +201,106 @@ fun LoginScreen(
         val focusRequester = if (embedded) refreshFocusRequester else closeFocusRequester
         runCatching { focusRequester.requestFocus() }
         while (isActive && !handled) {
-            val cookie = CookieManager.getInstance().getCookie("https://www.douyin.com")
-            if (cookie != null && isSessionCookie(cookie)) {
+            val cookie = collectSessionCookie(isSessionCookie)
+            if (cookie != null) {
                 handled = true
+                commitPending = true
                 CookieManager.getInstance().flush()
                 onLoggedIn(cookie)
+                break
             }
-            delay(700)
+            delay(600)
         }
     }
 
+    // 已经检测到登录态但界面没有被关掉，说明保存登录态失败，直接把错误显示出来。
+    LaunchedEffect(commitPending) {
+        if (commitPending) {
+            delay(1_800)
+            qrImage = null
+            error = "已获取登录 Cookie，但保存登录态失败，请反馈这一提示"
+        }
+    }
+
+    // 二维码单独提取出来用原生控件绘画：不再依赖抖音网页弹窗的布局。
     LaunchedEffect(webView, probeGeneration) {
-        delay(1_500)
-        repeat(45) { attempt ->
-            if (!isActive || handled || qrVisible) return@LaunchedEffect
-            val result = webView.evaluateJavascriptSuspend(LOGIN_PROBE_JS)
-            if (result.contains("qr", ignoreCase = true)) {
-                webView.evaluateJavascriptSuspend(FIT_LOGIN_MODAL_JS)
-                qrVisible = true
-                error = null
-                return@LaunchedEffect
+        delay(1_000)
+        var lastSrc = ""
+        var attempts = 0
+        var confirmTicks = 0
+        var redirectTried = false
+        var navigateTried = false
+        while (isActive && !handled) {
+            webView.evaluateJavascriptSuspend(QR_HOOK_JS)
+            val snapshot = parseQrSnapshot(webView.evaluateJavascriptSuspend(QR_STATE_JS))
+            if (snapshot.src.isNotEmpty() && snapshot.src != lastSrc) {
+                val decoded = decodeQrBitmap(snapshot.src)
+                if (decoded != null) {
+                    lastSrc = snapshot.src
+                    qrImage = decoded
+                }
             }
-            if (attempt >= 44) {
-                error = "二维码未出现，请点击“重新显示二维码”"
+            when (snapshot.state) {
+                QR_STATE_READY -> {
+                    attempts = 0
+                    confirmTicks = 0
+                    phase = QR_STATE_READY
+                    clearTransientError()
+                }
+
+                QR_STATE_SCANNED -> {
+                    attempts = 0
+                    confirmTicks = 0
+                    phase = QR_STATE_SCANNED
+                    clearTransientError()
+                }
+
+                QR_STATE_CONFIRMED -> {
+                    attempts = 0
+                    confirmTicks += 1
+                    phase = QR_STATE_CONFIRMED
+                    if (confirmTicks <= 1) clearTransientError()
+                    val redirect = snapshot.redirect
+                    if (!redirectTried && redirect.isNotEmpty()) {
+                        redirectTried = true
+                        webView.evaluateJavascriptSuspend(redirectFetchJs(redirect))
+                    }
+                    if (confirmTicks == 3 && !navigateTried) {
+                        navigateTried = true
+                        val target = redirect.ifEmpty { DOUYIN_HOME_URL }
+                        webView.post { webView.loadUrl(target) }
+                    }
+                    if (confirmTicks >= 12) {
+                        val hint = snapshot.description.trim()
+                        setTransientError(
+                            if (hint.isNotEmpty()) "登录未完成：$hint"
+                            else "登录未完成，未获取到登录 Cookie",
+                        )
+                    }
+                }
+
+                QR_STATE_EXPIRED -> {
+                    attempts = 0
+                    phase = QR_STATE_EXPIRED
+                    setTransientError("二维码已过期，正在自动刷新")
+                    webView.evaluateJavascriptSuspend(QR_REFRESH_JS)
+                }
+
+                else -> {
+                    phase = QR_STATE_WAITING
+                    attempts += 1
+                    if (attempts >= 30) {
+                        setTransientError("二维码未出现，请点击“刷新二维码”")
+                    }
+                }
             }
-            delay(1_000)
+            delay(800)
         }
     }
 
     val refreshLogin: () -> Unit = {
         error = null
-        qrVisible = false
-        loading = true
+        qrImage = null
         probeGeneration += 1
         webView.reload()
     }
@@ -230,9 +308,9 @@ fun LoginScreen(
     if (embedded) {
         EmbeddedLoginScreen(
             webView = webView,
-            loading = loading,
-            qrVisible = qrVisible,
+            qrImage = qrImage,
             error = error,
+            phase = phase,
             refreshFocusRequester = refreshFocusRequester,
             onRefresh = refreshLogin,
         )
@@ -248,9 +326,9 @@ fun LoginScreen(
         Row(modifier = Modifier.fillMaxSize()) {
             LoginRail(
                 width = railWidth,
-                loading = loading,
-                qrVisible = qrVisible,
+                qrImage = qrImage,
                 error = error,
+                phase = phase,
                 closeFocusRequester = closeFocusRequester,
                 refreshFocusRequester = refreshFocusRequester,
                 onRefresh = refreshLogin,
@@ -271,28 +349,12 @@ fun LoginScreen(
                         factory = { webView },
                         modifier = Modifier.fillMaxSize(),
                     )
-
-                    if (loading) {
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(16.dp))
-                                .padding(horizontal = 22.dp, vertical = 18.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(28.dp),
-                                color = Accent,
-                                strokeWidth = 3.dp,
-                            )
-                            Spacer(Modifier.size(10.dp))
-                            Text(
-                                text = "正在打开抖音授权页",
-                                color = TextSecondary,
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                        }
-                    }
+                    QrLoginCover(
+                        qrImage = qrImage,
+                        error = error,
+                        phase = phase,
+                        modifier = Modifier.matchParentSize(),
+                    )
                 }
             }
         }
@@ -302,21 +364,22 @@ fun LoginScreen(
 @Composable
 private fun EmbeddedLoginScreen(
     webView: WebView,
-    loading: Boolean,
-    qrVisible: Boolean,
+    qrImage: Bitmap?,
     error: String?,
+    phase: String,
     refreshFocusRequester: FocusRequester,
     onRefresh: () -> Unit,
 ) {
     val statusText = when {
         error != null -> error
-        loading -> "正在打开登录页"
-        qrVisible -> "二维码已显示，等待手机确认"
+        phase == QR_STATE_CONFIRMED -> "已确认，正在登录"
+        phase == QR_STATE_SCANNED -> "已扫码，请在手机上确认"
+        qrImage != null -> "二维码已显示，等待扫码"
         else -> "正在唤起二维码"
     }
     val statusColor = when {
         error != null -> MaterialTheme.colorScheme.error
-        qrVisible -> FocusRing
+        qrImage != null || phase == QR_STATE_SCANNED || phase == QR_STATE_CONFIRMED -> FocusRing
         else -> TextSecondary
     }
 
@@ -355,31 +418,12 @@ private fun EmbeddedLoginScreen(
                     factory = { webView },
                     modifier = Modifier.fillMaxSize(),
                 )
-
-                if (loading) {
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .background(
-                                Color.Black.copy(alpha = 0.72f),
-                                RoundedCornerShape(14.dp),
-                            )
-                            .padding(horizontal = 18.dp, vertical = 14.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(24.dp),
-                            color = Accent,
-                            strokeWidth = 3.dp,
-                        )
-                        Spacer(Modifier.size(8.dp))
-                        Text(
-                            text = "正在打开抖音授权页",
-                            color = TextSecondary,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-                }
+                QrLoginCover(
+                    qrImage = qrImage,
+                    error = error,
+                    phase = phase,
+                    modifier = Modifier.matchParentSize(),
+                )
             }
         }
         Spacer(Modifier.size(7.dp))
@@ -424,9 +468,9 @@ private fun EmbeddedLoginScreen(
 @Composable
 private fun LoginRail(
     width: Dp,
-    loading: Boolean,
-    qrVisible: Boolean,
+    qrImage: Bitmap?,
     error: String?,
+    phase: String,
     closeFocusRequester: FocusRequester,
     refreshFocusRequester: FocusRequester,
     onRefresh: () -> Unit,
@@ -434,13 +478,14 @@ private fun LoginRail(
 ) {
     val statusText = when {
         error != null -> error
-        loading -> "正在打开登录页"
-        qrVisible -> "二维码已显示\n等待手机确认"
+        phase == QR_STATE_CONFIRMED -> "已确认\n正在登录"
+        phase == QR_STATE_SCANNED -> "已扫码\n请在手机上确认"
+        qrImage != null -> "二维码已显示\n等待手机确认"
         else -> "正在唤起二维码"
     }
     val statusColor = when {
         error != null -> MaterialTheme.colorScheme.error
-        qrVisible -> FocusRing
+        qrImage != null || phase == QR_STATE_SCANNED || phase == QR_STATE_CONFIRMED -> FocusRing
         else -> TextSecondary
     }
 
@@ -533,6 +578,80 @@ private fun LoginRail(
 }
 
 @Composable
+private fun QrLoginCover(
+    qrImage: Bitmap?,
+    error: String?,
+    phase: String,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier.background(Ink),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (qrImage != null) {
+            BoxWithConstraints(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                val imageSide = minOf(maxWidth * 0.62f, maxHeight * 0.66f).coerceAtLeast(72.dp)
+                Surface(
+                    color = Color.White,
+                    shape = RoundedCornerShape(20.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Image(
+                            bitmap = remember(qrImage) { qrImage.asImageBitmap() },
+                            contentDescription = "抖音登录二维码",
+                            contentScale = ContentScale.Fit,
+                            filterQuality = FilterQuality.None,
+                            modifier = Modifier.size(imageSide),
+                        )
+                        Spacer(Modifier.size(6.dp))
+                        Text(
+                            text = when (phase) {
+                                QR_STATE_CONFIRMED -> "已确认，正在登录…"
+                                QR_STATE_SCANNED -> "已扫码，请在手机上确认"
+                                else -> "打开抖音 App 扫一扫"
+                            },
+                            color = Color(0xFF161823),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+        } else {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                if (error == null) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(30.dp),
+                        color = Accent,
+                        strokeWidth = 3.dp,
+                    )
+                    Spacer(Modifier.size(10.dp))
+                    Text(
+                        text = if (phase == QR_STATE_CONFIRMED) "正在完成登录…" else "正在打开抖音授权页",
+                        color = TextSecondary,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                } else {
+                    Text(
+                        text = error,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 18.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun LoginButton(
     label: String,
     modifier: Modifier = Modifier,
@@ -584,6 +703,73 @@ private fun LoginButton(
     }
 }
 
+private const val QR_STATE_WAITING = "waiting"
+private const val QR_STATE_READY = "ready"
+private const val QR_STATE_SCANNED = "scanned"
+private const val QR_STATE_CONFIRMED = "confirmed"
+private const val QR_STATE_EXPIRED = "expired"
+
+private const val DOUYIN_HOME_URL = "https://www.douyin.com/user/self"
+
+private val SESSION_COOKIE_URLS = listOf(
+    "https://www.douyin.com",
+    "https://www.douyin.com/user/self",
+    "https://sso.douyin.com",
+    "https://www.iesdouyin.com",
+)
+
+private fun collectSessionCookie(isSessionCookie: (String) -> Boolean): String? {
+    val manager = CookieManager.getInstance()
+    val cookies = linkedMapOf<String, String>()
+    for (url in SESSION_COOKIE_URLS) {
+        val header = runCatching { manager.getCookie(url) }.getOrNull() ?: continue
+        header.split(';').forEach { part ->
+            val separator = part.indexOf('=')
+            if (separator <= 0) return@forEach
+            val name = part.substring(0, separator).trim()
+            val value = part.substring(separator + 1).trim()
+            if (name.isNotEmpty() && value.isNotEmpty()) cookies[name] = value
+        }
+    }
+    if (cookies.isEmpty()) return null
+    val combined = cookies.entries.joinToString("; ") { (name, value) -> "$name=$value" }
+    return combined.takeIf(isSessionCookie)
+}
+
+private fun redirectFetchJs(url: String): String =
+    "(function(){try{fetch(${JSONObject.quote(url)},{credentials:'include',redirect:'follow'})" +
+        ".catch(function(){});return 'ok';}catch(e){return 'err';}})()"
+
+private data class QrSnapshot(
+    val state: String,
+    val src: String,
+    val redirect: String,
+    val description: String,
+)
+
+private fun parseQrSnapshot(raw: String?): QrSnapshot {
+    if (raw.isNullOrBlank()) return QrSnapshot(QR_STATE_WAITING, "", "", "")
+    return runCatching {
+        val unquoted = (JSONTokener(raw).nextValue() as? String) ?: raw
+        val obj = JSONObject(unquoted)
+        QrSnapshot(
+            obj.optString("state", QR_STATE_WAITING),
+            obj.optString("src", ""),
+            obj.optString("redirect", ""),
+            obj.optString("description", ""),
+        )
+    }.getOrDefault(QrSnapshot(QR_STATE_WAITING, "", "", ""))
+}
+
+private suspend fun decodeQrBitmap(dataUrl: String): Bitmap? = withContext(Dispatchers.Default) {
+    runCatching {
+        val base64 = dataUrl.substringAfter("base64,", "")
+        if (base64.isEmpty()) return@runCatching null
+        val bytes = Base64.decode(base64, Base64.DEFAULT)
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    }.getOrNull()
+}
+
 private suspend fun WebView.evaluateJavascriptSuspend(script: String): String =
     suspendCancellableCoroutine { continuation ->
         post {
@@ -593,82 +779,173 @@ private suspend fun WebView.evaluateJavascriptSuspend(script: String): String =
         }
     }
 
-private const val LOGIN_PROBE_JS = """
+private const val QR_HOOK_JS = """
     (function () {
-      const visible = (el) => {
-        const rect = el.getBoundingClientRect();
-        const style = getComputedStyle(el);
-        return rect.width > 0 && rect.height > 0 &&
-          style.display !== 'none' && style.visibility !== 'hidden';
-      };
-      const bodyText = (document.body?.innerText || '').replace(/\s+/g, '');
-      const isSsoLogin = location.hostname === 'sso.douyin.com' ||
-        location.hostname === 'login.douyin.com';
-      if (
-        isSsoLogin &&
-        document.readyState === 'complete' &&
-        (bodyText.includes('扫码登录') || bodyText.includes('已验证码登录'))
-      ) {
-        return 'qr';
+      try {
+        if (window.__dyTvQrHooked) return 'ok';
+        window.__dyTvQrHooked = true;
+        window.__dyTvQr = window.__dyTvQr || {
+          status: '', redirect: '', description: '', errorCode: 0, at: 0
+        };
+        function record(url, text) {
+          try {
+            if (!url || url.indexOf('/passport/web/check_qrconnect') < 0) return;
+            var obj = JSON.parse(text);
+            var d = obj && obj.data ? obj.data : obj;
+            if (!d) return;
+            window.__dyTvQr = {
+              status: String(d.status || ''),
+              redirect: String(d.redirect_url || ''),
+              description: String(d.description || ''),
+              errorCode: Number(d.error_code || 0),
+              at: Date.now()
+            };
+          } catch (e) {}
+        }
+        var origOpen = XMLHttpRequest.prototype.open;
+        var origSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function (method, url) {
+          try { this.__dyTvUrl = String(url || ''); } catch (e) {}
+          return origOpen.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.send = function () {
+          try {
+            var xhr = this;
+            if (xhr.__dyTvUrl && xhr.__dyTvUrl.indexOf('check_qrconnect') >= 0) {
+              xhr.addEventListener('load', function () {
+                try {
+                  var t = xhr.responseText || '';
+                  if (t) record(xhr.__dyTvUrl, t);
+                } catch (e) {}
+              });
+            }
+          } catch (e) {}
+          return origSend.apply(this, arguments);
+        };
+        if (typeof window.fetch === 'function') {
+          var origFetch = window.fetch;
+          window.fetch = function (input) {
+            var url = '';
+            try {
+              url = typeof input === 'string' ? input : (input && input.url) || '';
+            } catch (e) {}
+            var p = origFetch.apply(this, arguments);
+            try {
+              if (url && url.indexOf('check_qrconnect') >= 0) {
+                p.then(function (resp) {
+                  try {
+                    resp.clone().text().then(function (t) { record(url, t); });
+                  } catch (e) {}
+                });
+              }
+            } catch (e) {}
+            return p;
+          };
+        }
+        return 'ok';
+      } catch (e) {
+        return 'err';
       }
-      const qrContainer = Array.from(
-        document.querySelectorAll('[data-e2e="qrcode-login-container"]')
-      ).find(visible);
-      if (qrContainer) return 'qr';
-      const modal = Array.from(
-        document.querySelectorAll('.douyin_login_new_class')
-      ).find(visible);
-      const qr = document.querySelector('#douyin_login_comp_scan_code_qrcode');
-      if (modal && qr && visible(qr)) return 'qr';
-      if (modal) return 'qr';
-      const accountEntry = Array.from(
-        document.querySelectorAll('a, div, span')
-      ).find((el) => {
-        const text = (el.innerText || '').replace(/\s+/g, '').trim();
-        return visible(el) && text === '我的';
-      });
-      if (accountEntry && !globalThis.__douyinTvTriedAccountEntry) {
-        globalThis.__douyinTvTriedAccountEntry = true;
-        accountEntry.click();
-        return 'clicked';
-      }
-      return 'waiting';
     })();
 """
 
-private const val FIT_LOGIN_MODAL_JS = """
+private const val QR_STATE_JS = """
     (function () {
-      const modal = document.querySelector('.douyin_login_new_class');
-      if (!modal) return 'missing';
-      const viewportHeight = Math.max(
-        window.innerHeight || 0,
-        document.documentElement.clientHeight || 0,
-        600
-      );
-      document.documentElement.style.minHeight = viewportHeight + 'px';
-      document.body.style.minHeight = viewportHeight + 'px';
-      let node = modal.parentElement;
-      while (node && node !== document.body) {
-        const rect = node.getBoundingClientRect();
-        if (rect.height < 2) {
-          node.style.height = viewportHeight + 'px';
-          node.style.minHeight = viewportHeight + 'px';
+      try {
+        var hook = window.__dyTvQr || null;
+        var hookStatus = hook ? String(hook.status || '') : '';
+        var redirect = hook ? String(hook.redirect || '') : '';
+        var description = hook ? String(hook.description || '') : '';
+        var box = document.querySelector('#douyin_login_comp_scan_code_qrcode');
+        var img = box ? box.querySelector('img') : null;
+        if (!img) {
+          var candidates = document.querySelectorAll('img[src^="data:image"]');
+          for (var i = 0; i < candidates.length; i++) {
+            var el = candidates[i];
+            var parent = el.parentElement;
+            var key = (
+              String(el.id || '') + ' ' + String(el.className || '') + ' ' +
+              String((parent && parent.id) || '') + ' ' + String((parent && parent.className) || '')
+            ).toLowerCase();
+            if (key.indexOf('qr') >= 0 || key.indexOf('scan') >= 0) {
+              img = el;
+              break;
+            }
+          }
         }
-        node = node.parentElement;
-      }
-      const modalRect = modal.getBoundingClientRect();
-      if (modalRect.height > 0) {
-        const desiredTop = Math.max(
-          0,
-          Math.round((viewportHeight - modalRect.height) / 2)
-        );
-        const currentMargin = parseFloat(modal.style.marginTop) || 0;
-        const shift = Math.round(desiredTop - modalRect.top);
-        if (Math.abs(shift) > 2) {
-          modal.style.marginTop = (currentMargin + shift) + 'px';
+        var src = img && img.src ? img.src : '';
+        if (!src || src.indexOf('data:image') !== 0) src = '';
+        var scopes = [
+          document.querySelector('#douyin_login_comp_scan_code'),
+          document.querySelector('#animate_qrcode_container'),
+        ];
+        var scopeText = '';
+        var expired = false;
+        for (var j = 0; j < scopes.length; j++) {
+          var scope = scopes[j];
+          if (!scope) continue;
+          var text = (scope.textContent || '').replace(/\s+/g, '');
+          if (j === 0) scopeText = text;
+          if (text.indexOf('失效') >= 0 || text.indexOf('过期') >= 0) expired = true;
         }
+        if (document.querySelector('#douyin_login_comp_scan_code_qrcode_expired')) expired = true;
+        var domScanned = scopeText.indexOf('已扫码') >= 0 ||
+          scopeText.indexOf('扫码成功') >= 0 ||
+          scopeText.indexOf('请在手机') >= 0;
+        var domConfirmed = scopeText.indexOf('已确认') >= 0 ||
+          scopeText.indexOf('正在登录') >= 0 ||
+          scopeText.indexOf('登录中') >= 0;
+        var state = 'waiting';
+        if (hookStatus === '3' || hookStatus === 'confirmed' || domConfirmed) {
+          state = 'confirmed';
+        } else if (hookStatus === '2' || hookStatus === 'scanned' || domScanned) {
+          state = 'scanned';
+        } else if (expired) {
+          state = 'expired';
+        } else if (src) {
+          state = 'ready';
+        }
+        return JSON.stringify({
+          state: state,
+          src: src,
+          redirect: redirect,
+          description: description
+        });
+      } catch (e) {
+        return JSON.stringify({ state: 'waiting', src: '', redirect: '', description: '' });
       }
-      return 'fitted';
+    })();
+"""
+
+private const val QR_REFRESH_JS = """
+    (function () {
+      try {
+        if (window.__dyTvQr) {
+          window.__dyTvQr.status = '';
+          window.__dyTvQr.redirect = '';
+        }
+      } catch (e) {}
+      try {
+        const scopes = [
+          document.querySelector('#douyin_login_comp_scan_code'),
+          document.querySelector('#animate_qrcode_container'),
+        ];
+        for (let i = 0; i < scopes.length; i++) {
+          const scope = scopes[i];
+          if (!scope) continue;
+          const nodes = Array.from(scope.querySelectorAll('button, div, span, a, p'));
+          for (let j = 0; j < nodes.length; j++) {
+            const el = nodes[j];
+            const text = (el.textContent || '').replace(/\s+/g, '');
+            if (text.indexOf('刷新') < 0 || text.length > 12) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              try { el.click(); return 'clicked'; } catch (_) {}
+            }
+          }
+        }
+      } catch (_) {}
+      return 'none';
     })();
 """
 
@@ -735,52 +1012,6 @@ private const val AUTO_OPEN_LOGIN_JS = """
         globalThis.__douyinTvAutoLoginTimer = setInterval(clickLogin, 750);
       }
       clickLogin();
-    })();
-"""
-
-private const val LOGIN_MODAL_FIT_JS = """
-    (() => {
-      const fit = () => {
-        const modal = document.querySelector('.douyin_login_new_class');
-        if (!modal) return;
-        const viewportHeight = Math.max(
-          window.innerHeight || 0,
-          document.documentElement ? document.documentElement.clientHeight : 0,
-          600
-        );
-        if (document.documentElement) {
-          document.documentElement.style.minHeight = viewportHeight + 'px';
-        }
-        if (document.body) {
-          document.body.style.minHeight = viewportHeight + 'px';
-        }
-        let node = modal.parentElement;
-        while (node && node !== document.body) {
-          const rect = node.getBoundingClientRect();
-          if (rect.height < 2) {
-            node.style.setProperty('height', viewportHeight + 'px', 'important');
-            node.style.setProperty('min-height', viewportHeight + 'px', 'important');
-          }
-          node = node.parentElement;
-        }
-        const modalRect = modal.getBoundingClientRect();
-        if (modalRect.height > 0) {
-          const desiredTop = Math.max(
-            0,
-            Math.round((viewportHeight - modalRect.height) / 2)
-          );
-          const currentMargin = parseFloat(modal.style.marginTop) || 0;
-          const shift = Math.round(desiredTop - modalRect.top);
-          if (Math.abs(shift) > 2) {
-            modal.style.marginTop = (currentMargin + shift) + 'px';
-          }
-        }
-      };
-      globalThis.__douyinTvFitLoginModal = fit;
-      if (globalThis.__douyinTvFitLoginTimer) {
-        clearInterval(globalThis.__douyinTvFitLoginTimer);
-      }
-      globalThis.__douyinTvFitLoginTimer = setInterval(fit, 500);
     })();
 """
 
