@@ -97,6 +97,7 @@ fun LoginScreen(
     var probeGeneration by remember { mutableStateOf(0) }
     var phase by remember { mutableStateOf(QR_STATE_WAITING) }
     var commitPending by remember { mutableStateOf(false) }
+    var debugLine by remember { mutableStateOf("") }
     val clearTransientError: () -> Unit = { error = null }
     val setTransientError: (String) -> Unit = { message ->
         val current = error.orEmpty()
@@ -105,6 +106,7 @@ fun LoginScreen(
     val webView = remember {
         WebView(context).apply {
             setBackgroundColor(AndroidColor.BLACK)
+            WebView.setWebContentsDebuggingEnabled(true)
             CookieManager.getInstance().setAcceptCookie(true)
             settings.apply {
                 javaScriptEnabled = true
@@ -230,15 +232,33 @@ fun LoginScreen(
         var confirmTicks = 0
         var redirectTried = false
         var navigateTried = false
+        var lastPolls = -1
+        var lastPollChangeAt = System.currentTimeMillis()
+        var lastSrcChangeAt = System.currentTimeMillis()
         while (isActive && !handled) {
             webView.evaluateJavascriptSuspend(QR_HOOK_JS)
             val snapshot = parseQrSnapshot(webView.evaluateJavascriptSuspend(QR_STATE_JS))
+            val now = System.currentTimeMillis()
             if (snapshot.src.isNotEmpty() && snapshot.src != lastSrc) {
                 val decoded = decodeQrBitmap(snapshot.src)
                 if (decoded != null) {
                     lastSrc = snapshot.src
+                    lastSrcChangeAt = now
                     qrImage = decoded
                 }
+            }
+            if (snapshot.polls != lastPolls) {
+                lastPolls = snapshot.polls
+                lastPollChangeAt = now
+            }
+            debugLine = snapshot.debug +
+                " srcAge=" + ((now - lastSrcChangeAt) / 1000L) + "s" +
+                (if (snapshot.lastBody.isNotEmpty()) "\n" + snapshot.lastBody else "")
+            // 网页端轮询若已停（页面被判定隐藏、请求出错等），重新触发一次轮询。
+            val waitingScan = snapshot.state == QR_STATE_READY || snapshot.state == QR_STATE_SCANNED
+            if (waitingScan && now - lastPollChangeAt >= 6_000L) {
+                lastPollChangeAt = now
+                webView.evaluateJavascriptSuspend(RESTART_POLL_JS)
             }
             when (snapshot.state) {
                 QR_STATE_READY -> {
@@ -311,6 +331,7 @@ fun LoginScreen(
             qrImage = qrImage,
             error = error,
             phase = phase,
+            debugLine = debugLine,
             refreshFocusRequester = refreshFocusRequester,
             onRefresh = refreshLogin,
         )
@@ -353,6 +374,7 @@ fun LoginScreen(
                         qrImage = qrImage,
                         error = error,
                         phase = phase,
+                        debugLine = debugLine,
                         modifier = Modifier.matchParentSize(),
                     )
                 }
@@ -367,6 +389,7 @@ private fun EmbeddedLoginScreen(
     qrImage: Bitmap?,
     error: String?,
     phase: String,
+    debugLine: String,
     refreshFocusRequester: FocusRequester,
     onRefresh: () -> Unit,
 ) {
@@ -422,6 +445,7 @@ private fun EmbeddedLoginScreen(
                     qrImage = qrImage,
                     error = error,
                     phase = phase,
+                    debugLine = debugLine,
                     modifier = Modifier.matchParentSize(),
                 )
             }
@@ -582,6 +606,7 @@ private fun QrLoginCover(
     qrImage: Bitmap?,
     error: String?,
     phase: String,
+    debugLine: String,
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -647,6 +672,20 @@ private fun QrLoginCover(
                     )
                 }
             }
+        }
+        if (debugLine.isNotEmpty()) {
+            Text(
+                text = debugLine,
+                color = Color(0xFF9AA0AA),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp,
+                ),
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            )
         }
     }
 }
@@ -745,10 +784,13 @@ private data class QrSnapshot(
     val src: String,
     val redirect: String,
     val description: String,
+    val polls: Int,
+    val debug: String,
+    val lastBody: String,
 )
 
 private fun parseQrSnapshot(raw: String?): QrSnapshot {
-    if (raw.isNullOrBlank()) return QrSnapshot(QR_STATE_WAITING, "", "", "")
+    if (raw.isNullOrBlank()) return emptySnapshot()
     return runCatching {
         val unquoted = (JSONTokener(raw).nextValue() as? String) ?: raw
         val obj = JSONObject(unquoted)
@@ -757,9 +799,14 @@ private fun parseQrSnapshot(raw: String?): QrSnapshot {
             obj.optString("src", ""),
             obj.optString("redirect", ""),
             obj.optString("description", ""),
+            obj.optInt("polls", 0),
+            obj.optString("debug", ""),
+            obj.optString("lastBody", ""),
         )
-    }.getOrDefault(QrSnapshot(QR_STATE_WAITING, "", "", ""))
+    }.getOrDefault(emptySnapshot())
 }
+
+private fun emptySnapshot() = QrSnapshot(QR_STATE_WAITING, "", "", "", 0, "", "")
 
 private suspend fun decodeQrBitmap(dataUrl: String): Bitmap? = withContext(Dispatchers.Default) {
     runCatching {
@@ -782,24 +829,42 @@ private suspend fun WebView.evaluateJavascriptSuspend(script: String): String =
 private const val QR_HOOK_JS = """
     (function () {
       try {
+        try {
+          Object.defineProperty(document, 'visibilityState', {
+            get: function () { return 'visible'; },
+            configurable: true
+          });
+          Object.defineProperty(document, 'hidden', {
+            get: function () { return false; },
+            configurable: true
+          });
+          try { document.hasFocus = function () { return true; }; } catch (e) {}
+        } catch (e) {}
+        var st = window.__dyTvQr || {
+          status: '', redirect: '', description: '', errorCode: 0, at: 0,
+          polls: 0, http: 0, errors: 0, lastError: '', lastBody: '',
+          gotQr: false, token: ''
+        };
+        window.__dyTvQr = st;
         if (window.__dyTvQrHooked) return 'ok';
         window.__dyTvQrHooked = true;
-        window.__dyTvQr = window.__dyTvQr || {
-          status: '', redirect: '', description: '', errorCode: 0, at: 0
-        };
-        function record(url, text) {
+        function record(url, text, http) {
           try {
-            if (!url || url.indexOf('/passport/web/check_qrconnect') < 0) return;
             var obj = JSON.parse(text);
             var d = obj && obj.data ? obj.data : obj;
             if (!d) return;
-            window.__dyTvQr = {
-              status: String(d.status || ''),
-              redirect: String(d.redirect_url || ''),
-              description: String(d.description || ''),
-              errorCode: Number(d.error_code || 0),
-              at: Date.now()
-            };
+            if (url.indexOf('get_qrcode') >= 0) {
+              st.gotQr = true;
+              st.token = String(d.token || '');
+              return;
+            }
+            st.status = String(d.status || '');
+            st.redirect = String(d.redirect_url || '');
+            st.description = String(d.description || '');
+            st.errorCode = Number(d.error_code || 0);
+            st.at = Date.now();
+            st.http = http || 0;
+            st.lastBody = String(text).slice(0, 160);
           } catch (e) {}
         }
         var origOpen = XMLHttpRequest.prototype.open;
@@ -811,13 +876,15 @@ private const val QR_HOOK_JS = """
         XMLHttpRequest.prototype.send = function () {
           try {
             var xhr = this;
-            if (xhr.__dyTvUrl && xhr.__dyTvUrl.indexOf('check_qrconnect') >= 0) {
+            var u = xhr.__dyTvUrl || '';
+            if (u.indexOf('check_qrconnect') >= 0 || u.indexOf('get_qrcode') >= 0) {
+              if (u.indexOf('check_qrconnect') >= 0) st.polls += 1;
               xhr.addEventListener('load', function () {
-                try {
-                  var t = xhr.responseText || '';
-                  if (t) record(xhr.__dyTvUrl, t);
-                } catch (e) {}
+                try { record(u, xhr.responseText || '', xhr.status); } catch (e) {}
               });
+              xhr.addEventListener('error', function () { st.errors += 1; st.lastError = 'xhr-error'; });
+              xhr.addEventListener('timeout', function () { st.errors += 1; st.lastError = 'xhr-timeout'; });
+              xhr.addEventListener('abort', function () { st.errors += 1; st.lastError = 'xhr-abort'; });
             }
           } catch (e) {}
           return origSend.apply(this, arguments);
@@ -831,17 +898,27 @@ private const val QR_HOOK_JS = """
             } catch (e) {}
             var p = origFetch.apply(this, arguments);
             try {
-              if (url && url.indexOf('check_qrconnect') >= 0) {
+              if (url.indexOf('check_qrconnect') >= 0 || url.indexOf('get_qrcode') >= 0) {
+                if (url.indexOf('check_qrconnect') >= 0) st.polls += 1;
                 p.then(function (resp) {
                   try {
-                    resp.clone().text().then(function (t) { record(url, t); });
+                    resp.clone().text().then(function (t) { record(url, t, resp.status); });
                   } catch (e) {}
-                });
+                }).catch(function () { st.errors += 1; st.lastError = 'fetch-error'; });
               }
             } catch (e) {}
             return p;
           };
         }
+        try {
+          window.addEventListener('error', function (ev) {
+            st.lastError = 'js:' + String((ev && ev.message) || '').slice(0, 80);
+          });
+          window.addEventListener('unhandledrejection', function (ev) {
+            var r = ev && ev.reason;
+            st.lastError = 'rej:' + String((r && (r.message || r.description)) || r || '').slice(0, 80);
+          });
+        } catch (e) {}
         return 'ok';
       } catch (e) {
         return 'err';
@@ -852,10 +929,10 @@ private const val QR_HOOK_JS = """
 private const val QR_STATE_JS = """
     (function () {
       try {
-        var hook = window.__dyTvQr || null;
-        var hookStatus = hook ? String(hook.status || '') : '';
-        var redirect = hook ? String(hook.redirect || '') : '';
-        var description = hook ? String(hook.description || '') : '';
+        var st = window.__dyTvQr || {};
+        var hookStatus = String(st.status || '');
+        var redirect = String(st.redirect || '');
+        var description = String(st.description || '');
         var box = document.querySelector('#douyin_login_comp_scan_code_qrcode');
         var img = box ? box.querySelector('img') : null;
         if (!img) {
@@ -905,14 +982,44 @@ private const val QR_STATE_JS = """
         } else if (src) {
           state = 'ready';
         }
+        var ago = st.at ? Math.round((Date.now() - st.at) / 1000) : -1;
+        var debug = 'polls=' + (st.polls || 0) +
+          ' last=' + hookStatus + '/' + (st.errorCode || 0) +
+          ' http=' + (st.http || 0) +
+          ' xerr=' + (st.errors || 0) +
+          ' vis=' + document.visibilityState +
+          ' hid=' + document.hidden +
+          ' qr=' + (st.gotQr ? 1 : 0) +
+          ' tok=' + (st.token ? st.token.length : 0) +
+          ' ago=' + ago + 's' +
+          (st.lastError ? ' e=' + st.lastError : '') +
+          ' url=' + location.host + location.pathname;
         return JSON.stringify({
           state: state,
           src: src,
           redirect: redirect,
-          description: description
+          description: description,
+          polls: Number(st.polls || 0),
+          debug: debug,
+          lastBody: String(st.lastBody || '').slice(0, 120)
         });
       } catch (e) {
-        return JSON.stringify({ state: 'waiting', src: '', redirect: '', description: '' });
+        return JSON.stringify({
+          state: 'waiting', src: '', redirect: '', description: '',
+          polls: 0, debug: 'err:' + String(e), lastBody: ''
+        });
+      }
+    })();
+"""
+
+private const val RESTART_POLL_JS = """
+    (function () {
+      try {
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new Event('focus'));
+        return 'ok';
+      } catch (e) {
+        return 'err';
       }
     })();
 """
@@ -1039,5 +1146,16 @@ private const val DESKTOP_LOGIN_JS = """
       define(Screen.prototype, 'height', 720);
       define(Screen.prototype, 'availWidth', 1280);
       define(Screen.prototype, 'availHeight', 720);
+      try {
+        Object.defineProperty(document, 'visibilityState', {
+          get: () => 'visible',
+          configurable: true,
+        });
+        Object.defineProperty(document, 'hidden', {
+          get: () => false,
+          configurable: true,
+        });
+      } catch (_) {}
+      try { document.hasFocus = () => true; } catch (_) {}
     })();
 """
